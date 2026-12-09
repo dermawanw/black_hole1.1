@@ -9,7 +9,7 @@ layout(std140, binding = 1) uniform Camera {
     vec3 camForward; float _pad3;
     float tanHalfFov;
     float aspect;
-    bool moving;
+    int   moving;
     int   _pad4;
 } cam;
 
@@ -28,129 +28,139 @@ layout(std140, binding = 3) uniform Objects {
 };
 
 const float SagA_rs = 1.269e10;
-const float D_LAMBDA = 1e7;
-const double ESCAPE_R = 1e30;
+const float INV_RS = 1.0 / SagA_rs;
+const float MIN_DLAMBDA = 0.005;
+const float MAX_DLAMBDA = 0.5;
+const float ESCAPE_R = 120.0;
 
-// Globals to store hit info
+// Globals to store hit info (in normalized units of SagA_rs)
 vec4 objectColor = vec4(0.0);
 vec3 hitCenter = vec3(0.0);
 float hitRadius = 0.0;
 
-struct Ray {
-    float x, y, z, r, theta, phi;
-    float dr, dtheta, dphi;
-    float E, L;
-};
-Ray initRay(vec3 pos, vec3 dir) {
-    Ray ray;
-    ray.x = pos.x; ray.y = pos.y; ray.z = pos.z;
-    ray.r = length(pos);
-    ray.theta = acos(pos.z / ray.r);
-    ray.phi = atan(pos.y, pos.x);
+// Returns true on hit, captures exact surface hit point, center, radius, and base color
+bool interceptObject(vec3 oldPos, vec3 newPos, out vec3 hitPos) {
+    vec3 seg = newPos - oldPos;
+    float a = dot(seg, seg);
+    if (a < 1e-12) return false;
 
-    float dx = dir.x, dy = dir.y, dz = dir.z;
-    ray.dr     = sin(ray.theta)*cos(ray.phi)*dx + sin(ray.theta)*sin(ray.phi)*dy + cos(ray.theta)*dz;
-    ray.dtheta = (cos(ray.theta)*cos(ray.phi)*dx + cos(ray.theta)*sin(ray.phi)*dy - sin(ray.theta)*dz) / ray.r;
-    ray.dphi   = (-sin(ray.phi)*dx + cos(ray.phi)*dy) / (ray.r * sin(ray.theta));
+    float bestT = 2.0;
+    int hitIdx = -1;
+    vec3 bestCenter = vec3(0.0);
+    float bestRadius = 0.0;
 
-    ray.L = ray.r * ray.r * sin(ray.theta) * ray.dphi;
-    float f = 1.0 - SagA_rs / ray.r;
-    float dt_dL = sqrt((ray.dr*ray.dr)/f + ray.r*ray.r*(ray.dtheta*ray.dtheta + sin(ray.theta)*sin(ray.theta)*ray.dphi*ray.dphi));
-    ray.E = f * dt_dL;
-
-    return ray;
-}
-
-bool intercept(Ray ray, float rs) {
-    return ray.r <= rs;
-}
-// Returns true on hit, captures center, radius, and base color
-bool interceptObject(Ray ray) {
-    vec3 P = vec3(ray.x, ray.y, ray.z);
     for (int i = 0; i < numObjects; ++i) {
-        vec3 center = objPosRadius[i].xyz;
-        float radius = objPosRadius[i].w;
-        if (distance(P, center) <= radius) {
-            objectColor = objColor[i];
-            hitCenter = center;
-            hitRadius = radius;
-            return true;
+        vec3 center = objPosRadius[i].xyz * INV_RS;
+        float radius = objPosRadius[i].w * INV_RS;
+        vec3 oc = oldPos - center;
+        float c = dot(oc, oc) - radius * radius;
+        if (c <= 0.0) {
+            bestT = 0.0;
+            hitIdx = i;
+            bestCenter = center;
+            bestRadius = radius;
+            break;
         }
+        float b = dot(oc, seg);
+        float disc = b * b - a * c;
+        if (disc >= 0.0) {
+            float t = (-b - sqrt(disc)) / a;
+            if (t >= 0.0 && t <= 1.0 && t < bestT) {
+                bestT = t;
+                hitIdx = i;
+                bestCenter = center;
+                bestRadius = radius;
+            }
+        }
+    }
+
+    if (hitIdx >= 0) {
+        hitPos = oldPos + bestT * seg;
+        objectColor = objColor[hitIdx];
+        hitCenter = bestCenter;
+        hitRadius = bestRadius;
+        return true;
     }
     return false;
 }
 
-void geodesicRHS(Ray ray, out vec3 d1, out vec3 d2) {
-    float r = ray.r, theta = ray.theta;
-    float dr = ray.dr, dtheta = ray.dtheta, dphi = ray.dphi;
-    float f = 1.0 - SagA_rs / r;
-    float dt_dL = ray.E / f;
-
-    d1 = vec3(dr, dtheta, dphi);
-    d2.x = - (SagA_rs / (2.0 * r*r)) * f * dt_dL * dt_dL
-         + (SagA_rs / (2.0 * r*r * f)) * dr * dr
-         + r * (dtheta*dtheta + sin(theta)*sin(theta)*dphi*dphi);
-    d2.y = -2.0*dr*dtheta/r + sin(theta)*cos(theta)*dphi*dphi;
-    d2.z = -2.0*dr*dphi/r - 2.0*cos(theta)/(sin(theta)) * dtheta * dphi;
+// Exact 3D Cartesian Schwarzschild null geodesic acceleration in r_s = 1 units:
+// d^2 p / d lambda^2 = -1.5 * |h|^2 * p / |p|^5
+vec3 geodesicAccel(vec3 p, float h2) {
+    float invR2 = 1.0 / dot(p, p);
+    float invR = sqrt(invR2);
+    return (-1.5 * h2 * invR2 * invR2 * invR) * p;
 }
-void rk4Step(inout Ray ray, float dL) {
-    vec3 k1a, k1b;
-    geodesicRHS(ray, k1a, k1b);
 
-    ray.r      += dL * k1a.x;
-    ray.theta  += dL * k1a.y;
-    ray.phi    += dL * k1a.z;
-    ray.dr     += dL * k1b.x;
-    ray.dtheta += dL * k1b.y;
-    ray.dphi   += dL * k1b.z;
-
-    ray.x = ray.r * sin(ray.theta) * cos(ray.phi);
-    ray.y = ray.r * sin(ray.theta) * sin(ray.phi);
-    ray.z = ray.r * cos(ray.theta);
-}
-bool crossesEquatorialPlane(vec3 oldPos, vec3 newPos) {
-    bool crossed = (oldPos.y * newPos.y < 0.0);
-    float r = length(vec2(newPos.x, newPos.z));
-    return crossed && (r >= disk_r1 && r <= disk_r2);
+bool crossesEquatorialPlane(vec3 oldPos, vec3 newPos, float r1Sq, float r2Sq, out vec3 hitPos) {
+    if (oldPos.y * newPos.y >= 0.0) return false;
+    float denom = oldPos.y - newPos.y;
+    float t = (abs(denom) > 1e-6) ? (oldPos.y / denom) : 0.5;
+    hitPos = mix(oldPos, newPos, clamp(t, 0.0, 1.0));
+    float r2 = hitPos.x * hitPos.x + hitPos.z * hitPos.z;
+    return (r2 >= r1Sq && r2 <= r2Sq);
 }
 
 void main() {
-    int WIDTH  = cam.moving ? 200 : 200;
-    int HEIGHT = cam.moving ? 150 : 150;
+    ivec2 imgSize = imageSize(outImage);
+    int WIDTH  = imgSize.x;
+    int HEIGHT = imgSize.y;
 
     ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
     if (pix.x >= WIDTH || pix.y >= HEIGHT) return;
 
-    // Init Ray
+    // Init Ray in dimensionless units (1.0 = SagA_rs)
     float u = (2.0 * (pix.x + 0.5) / WIDTH - 1.0) * cam.aspect * cam.tanHalfFov;
     float v = (1.0 - 2.0 * (pix.y + 0.5) / HEIGHT) * cam.tanHalfFov;
     vec3 dir = normalize(u * cam.camRight - v * cam.camUp + cam.camForward);
-    Ray ray = initRay(cam.camPos, dir);
+
+    vec3 camPosNorm = cam.camPos * INV_RS;
+    vec3 pos = camPosNorm;
+    vec3 vel = dir;
+    vec3 hVec = cross(pos, vel);
+    float h2 = dot(hVec, hVec);
+    vec3 acc = geodesicAccel(pos, h2);
 
     vec4 color = vec4(0.0);
-    vec3 prevPos = vec3(ray.x, ray.y, ray.z);
-    float lambda = 0.0;
+    vec3 prevPos = pos;
+    vec3 diskHitPos = pos;
+    vec3 objHitPos = pos;
 
     bool hitBlackHole = false;
     bool hitDisk      = false;
     bool hitObject    = false;
 
-    int steps = cam.moving ? 60000 : 60000;
+    float r1 = disk_r1 * INV_RS;
+    float r2 = disk_r2 * INV_RS;
+    float r1Sq = r1 * r1;
+    float r2Sq = r2 * r2;
+    float escapeR2 = max(ESCAPE_R * ESCAPE_R, dot(pos, pos) + 400.0);
+
+    int steps = (cam.moving != 0) ? 1000 : 2000;
 
     for (int i = 0; i < steps; ++i) {
-        if (intercept(ray, SagA_rs)) { hitBlackHole = true; break; }
-        rk4Step(ray, D_LAMBDA);
-        lambda += D_LAMBDA;
+        float dist2 = dot(pos, pos);
+        if (dist2 <= 1.0) { hitBlackHole = true; break; }
+        if (dist2 > escapeR2 && dot(pos, vel) > 0.0) break;
 
-        vec3 newPos = vec3(ray.x, ray.y, ray.z);
-        if (crossesEquatorialPlane(prevPos, newPos)) { hitDisk = true; break; }
-        if (interceptObject(ray)) { hitObject = true; break; }
-        prevPos = newPos;
-        if (ray.r > ESCAPE_R) break;
+        float r = sqrt(dist2);
+        float dL = clamp((r - 1.0) * 0.025, MIN_DLAMBDA, MAX_DLAMBDA);
+
+        // Velocity Verlet step
+        pos += vel * dL + (0.5 * dL * dL) * acc;
+
+        if (crossesEquatorialPlane(prevPos, pos, r1Sq, r2Sq, diskHitPos)) { hitDisk = true; break; }
+        if (dot(pos, pos) <= 1.0) { hitBlackHole = true; break; }
+        if (interceptObject(prevPos, pos, objHitPos)) { hitObject = true; break; }
+
+        vec3 nextAcc = geodesicAccel(pos, h2);
+        vel += (0.5 * dL) * (acc + nextAcc);
+        acc = nextAcc;
+        prevPos = pos;
     }
 
     if (hitDisk) {
-        double r = length(vec3(ray.x, ray.y, ray.z)) / disk_r2;
+        float r = length(diskHitPos) / r2;
         vec3 diskColor = vec3(1.0, r, 0.2);
         //r = 1.0 - abs(r - 0.5) * 2.0;
         color = vec4(diskColor, r);
@@ -159,10 +169,9 @@ void main() {
         color = vec4(0.0, 0.0, 0.0, 1.0);
 
     } else if (hitObject) {
-        // Compute shading
-        vec3 P = vec3(ray.x, ray.y, ray.z);
-        vec3 N = normalize(P - hitCenter);
-        vec3 V = normalize(cam.camPos - P);
+        // Compute shading at exact surface intersection
+        vec3 N = normalize(objHitPos - hitCenter);
+        vec3 V = normalize(camPosNorm - objHitPos);
         float ambient = 0.1;
         float diff = max(dot(N, V), 0.0);
         float intensity = ambient + (1.0 - ambient) * diff;

@@ -168,8 +168,8 @@ struct Engine {
 
     int WIDTH = 800;  // Window width
     int HEIGHT = 600; // Window height
-    int COMPUTE_WIDTH  = 200;   // Compute resolution width
-    int COMPUTE_HEIGHT = 150;  // Compute resolution height
+    int COMPUTE_WIDTH  = 800;   // Compute resolution width (full when still)
+    int COMPUTE_HEIGHT = 600;  // Compute resolution height (full when still)
     float width = 100000000000.0f; // Width of the viewport in meters
     float height = 75000000000.0f; // Height of the viewport in meters
     
@@ -188,6 +188,7 @@ struct Engine {
             exit(EXIT_FAILURE);
         }
         glfwMakeContextCurrent(window);
+        glfwSwapInterval(1); // Enable V-Sync to cap FPS to monitor refresh rate
         glewExperimental = GL_TRUE;
         GLenum glewErr = glewInit();
         if (glewErr != GLEW_OK) {
@@ -321,7 +322,7 @@ struct Engine {
         glUniform1i(glGetUniformLocation(shaderProgram, "screenTexture"), 0);
 
         glDisable(GL_DEPTH_TEST);  // draw as background
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 6);  // 2 triangles
+        glDrawArrays(GL_TRIANGLES, 0, 6);  // 2 triangles
         glEnable(GL_DEPTH_TEST);
     }
     GLuint CreateShaderProgram(){
@@ -462,20 +463,27 @@ struct Engine {
         return prog;
     }
     void dispatchCompute(const Camera& cam) {
-        // determine target compute‐res
-        int cw = cam.moving ? COMPUTE_WIDTH  : 200;
-        int ch = cam.moving ? COMPUTE_HEIGHT : 150;
+        // determine target compute-res (400x300 while moving, 800x600 when still)
+        bool isMoving = cam.dragging || cam.panning;
+        int cw = isMoving ? (COMPUTE_WIDTH / 2)  : COMPUTE_WIDTH;
+        int ch = isMoving ? (COMPUTE_HEIGHT / 2) : COMPUTE_HEIGHT;
 
-        // 1) reallocate the texture if needed
-        glBindTexture(GL_TEXTURE_2D, texture);
-        glTexImage2D(GL_TEXTURE_2D,
-                    0,                // mip
-                    GL_RGBA8,         // internal format
-                    cw,               // width
-                    ch,               // height
-                    0, GL_RGBA, 
-                    GL_UNSIGNED_BYTE, 
-                    nullptr);
+        // 1) reallocate the texture only if dimensions changed
+        static int allocW = COMPUTE_WIDTH;
+        static int allocH = COMPUTE_HEIGHT;
+        if (cw != allocW || ch != allocH) {
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glTexImage2D(GL_TEXTURE_2D,
+                        0,                // mip
+                        GL_RGBA8,         // internal format
+                        cw,               // width
+                        ch,               // height
+                        0, GL_RGBA, 
+                        GL_UNSIGNED_BYTE, 
+                        nullptr);
+            allocW = cw;
+            allocH = ch;
+        }
 
         // 2) bind compute program & UBOs
         glUseProgram(computeProgram);
@@ -502,7 +510,7 @@ struct Engine {
             vec3 forward; float _pad3;
             float tanHalfFov;
             float aspect;
-            bool moving;
+            int moving;
             int _pad4;
         } data;
         vec3 fwd = normalize(cam.target - cam.position());
@@ -516,7 +524,7 @@ struct Engine {
         data.forward = fwd;
         data.tanHalfFov = tan(radians(60.0f * 0.5f));
         data.aspect = float(WIDTH) / float(HEIGHT);
-        data.moving = cam.dragging || cam.panning;
+        data.moving = (cam.dragging || cam.panning) ? 1 : 0;
 
         glBindBuffer(GL_UNIFORM_BUFFER, cameraUBO);
         glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(UBOData), &data);
@@ -645,7 +653,10 @@ int main() {
     lastPrintTime = chrono::duration<double>(t0.time_since_epoch()).count();
 
     double lastTime = glfwGetTime();
+    double fpsTimer = lastTime;
+    int    fpsFrames = 0;
     int   renderW  = 800, renderH = 600, numSteps = 80000;
+    engine.generateGrid(objects);
     while (!glfwWindowShouldClose(engine.window)) {
         glClearColor(0.0f, 0.0f, 0.0f, 1.0f);  // optional, but good practice
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -654,40 +665,32 @@ int main() {
         double dt    = now - lastTime;   // seconds since last frame
         lastTime     = now;
 
-        // Gravity
-        for (auto& obj : objects) {
-            for (auto& obj2 : objects) {
-                if (&obj == &obj2) continue; // skip self-interaction
-                 float dx  = obj2.posRadius.x - obj.posRadius.x;
-                 float dy = obj2.posRadius.y - obj.posRadius.y;
-                 float dz = obj2.posRadius.z - obj.posRadius.z;
-                 float distance = sqrt(dx * dx + dy * dy + dz * dz);
-                 if (distance > 0) {
-                        vector<double> direction = {dx / distance, dy / distance, dz / distance};
-                        //distance *= 1000;
-                        double Gforce = (G * obj.mass * obj2.mass) / (distance * distance);
+        // Gravity (only compute & rebuild grid when active)
+        if (Gravity) {
+            for (auto& obj : objects) {
+                for (auto& obj2 : objects) {
+                    if (&obj == &obj2) continue; // skip self-interaction
+                    float dx = obj2.posRadius.x - obj.posRadius.x;
+                    float dy = obj2.posRadius.y - obj.posRadius.y;
+                    float dz = obj2.posRadius.z - obj.posRadius.z;
+                    float distance = sqrt(dx * dx + dy * dy + dz * dz);
+                    if (distance > 0.0f) {
+                        double invDist = 1.0 / double(distance);
+                        double acc1 = (G * obj2.mass) * invDist * invDist;
+                        obj.velocity.x += static_cast<float>(dx * invDist * acc1);
+                        obj.velocity.y += static_cast<float>(dy * invDist * acc1);
+                        obj.velocity.z += static_cast<float>(dz * invDist * acc1);
 
-                        double acc1 = Gforce / obj.mass;
-                        std::vector<double> acc = {direction[0] * acc1, direction[1] * acc1, direction[2] * acc1};
-                        if (Gravity) {
-                            obj.velocity.x += acc[0];
-                            obj.velocity.y += acc[1];
-                            obj.velocity.z += acc[2];
-
-                            obj.posRadius.x += obj.velocity.x;
-                            obj.posRadius.y += obj.velocity.y;
-                            obj.posRadius.z += obj.velocity.z;
-                            cout << "velocity: " <<obj.velocity.x<<", " <<obj.velocity.y<<", " <<obj.velocity.z<<endl;
-                        }
+                        obj.posRadius.x += obj.velocity.x;
+                        obj.posRadius.y += obj.velocity.y;
+                        obj.posRadius.z += obj.velocity.z;
                     }
+                }
             }
+            engine.generateGrid(objects);
         }
 
-
-
         // ---------- GRID ------------- //
-        // 2) rebuild grid mesh on CPU
-        engine.generateGrid(objects);
         // 5) overlay the bent grid
         mat4 view = lookAt(camera.position(), camera.target, vec3(0,1,0));
         mat4 proj = perspective(radians(60.0f), float(engine.COMPUTE_WIDTH)/engine.COMPUTE_HEIGHT, 1e9f, 1e14f);
@@ -702,6 +705,17 @@ int main() {
         // 6) present to screen
         glfwSwapBuffers(engine.window);
         glfwPollEvents();
+
+        // Update FPS counter in window title every 0.5s
+        fpsFrames++;
+        if (now - fpsTimer >= 0.5) {
+            double fps = fpsFrames / (now - fpsTimer);
+            std::ostringstream title;
+            title << "Black Hole | " << std::fixed << std::setprecision(1) << fps << " FPS";
+            glfwSetWindowTitle(engine.window, title.str().c_str());
+            fpsFrames = 0;
+            fpsTimer = now;
+        }
     }
 
     glfwDestroyWindow(engine.window);
