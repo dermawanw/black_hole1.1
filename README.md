@@ -1,5 +1,17 @@
 # **black**_**hole**
 
+> **Fork note:** Forked from [kavan010/black_hole](https://github.com/kavan010/black_hole) with GPU raytracer and rendering optimizations in `geodesic.comp` and `black_hole.cpp`.
+
+## **Optimizations in This Fork**
+
+* **3D Cartesian Velocity Verlet Geodesic Integrator (`geodesic.comp`):** Replaced spherical-coordinate Euler stepping with dimensionless 3D Cartesian Schwarzschild null geodesics ($r_s = 1$) using a 2nd-order Velocity Verlet integrator. Removes per-step `sin`/`cos` calls and eliminates Z-axis polar singularity artifacts.
+* **Adaptive Step Sizing & Early Escape (`geodesic.comp`):** Scales step size dynamically with distance from the event horizon and terminates rays early once they move past the escape radius.
+* **Exact Intersections (`geodesic.comp`):** Added linear interpolation on the equatorial plane ($y = 0$) for smoother accretion disk edges and exact ray-segment/sphere intersection for clean surface normals without concentric banding.
+* **Adaptive Compute Resolution (`black_hole.cpp`):** Renders at full `800x600` when the camera is stationary and drops to `400x300` while orbiting/panning, reallocating the compute texture only when resolution changes.
+* **Rendering & Loop Fixes (`black_hole.cpp`):** Fixed `drawFullScreenQuad()` from `GL_TRIANGLE_STRIP` to `GL_TRIANGLES` (removing the diagonal blending seam), enabled V-Sync (`glfwSwapInterval(1)`), skipped per-frame CPU gravity/grid rebuilds when gravity is inactive, and added a window-title FPS counter.
+
+---
+
 Black hole simulation project
 
 Here is the black hole raw code, everything will be inside a src bin incase you want to copy the files
